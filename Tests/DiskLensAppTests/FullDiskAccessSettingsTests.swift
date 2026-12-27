@@ -23,6 +23,7 @@ struct FullDiskAccessSettingsTests {
         #expect(settings.requiresManualSelection)
         var attempted: [String] = []
         let failed = settings.open { url in
+            #expect(settings.shouldHighlight(url) == attempted.isEmpty)
             attempted.append(url.absoluteString)
             return false
         }
@@ -47,11 +48,17 @@ struct FullDiskAccessSettingsTests {
         let version = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 1)
         let settings = FullDiskAccessSettings(bundleURL: app, systemVersion: version)
         #expect(!settings.requiresManualSelection)
-        var attempts: [String?] = []
+        var attempts: [String] = []
         settings.open { url in
-            attempts.append(url.query)
+            #expect(!settings.shouldHighlight(url))
+            attempts.append(url.absoluteString)
             return false
         }
-        #expect(attempts == ["Privacy_AllFiles", "Privacy_AllFiles", nil])
+        #expect(
+            attempts == [
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles",
+                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension",
+            ])
     }
 }

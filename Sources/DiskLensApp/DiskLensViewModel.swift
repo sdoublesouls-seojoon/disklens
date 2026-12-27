@@ -169,7 +169,7 @@ final class DiskLensViewModel: ObservableObject {
         settingsHighlight.hide()
         didOpenSettingsFromOnboarding = accessSettings.open { url in
             guard NSWorkspace.shared.open(url) else { return false }
-            if accessSettings.requiresManualSelection && url.query == "Privacy_AllFiles" {
+            if accessSettings.shouldHighlight(url) {
                 settingsHighlight.show()
             }
             return true
