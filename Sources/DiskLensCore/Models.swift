@@ -1,5 +1,11 @@
 import Foundation
 
+public enum FullDiskAccessStatus: String, Codable, Sendable, Equatable {
+    case granted
+    case denied
+    case unknown
+}
+
 public enum SafetyLevel: String, Codable, Sendable, CaseIterable, Identifiable {
     case safe
     case review
@@ -224,10 +230,40 @@ public struct ScanSnapshot: Codable, Sendable {
     public let groups: [MatchedGroup]
     public let unmappedEntries: [DiskEntry]
     public let permissionWarning: Bool
+    public let fullDiskAccess: FullDiskAccessStatus
     public let brewWarning: String?
 
     public var systemDataTotalBytes: Int64 {
         groups.reduce(0) { $0 + $1.totalBytes }
+    }
+
+    public var homeHiddenBytes: Int64 {
+        groups
+            .flatMap(\.entries)
+            .filter { Self.isHomeDotEntry($0) }
+            .reduce(0) { $0 + $1.bytes }
+    }
+
+    public var macosSystemDataBytes: Int64 {
+        max(0, systemDataTotalBytes - homeHiddenBytes)
+    }
+
+    private static func isHomeDotEntry(_ entry: DiskEntry) -> Bool {
+        if entry.kind == .hidden { return true }
+        let lower = entry.path.lowercased()
+        if lower.contains("/library/")
+            || lower.hasPrefix("/library/")
+            || lower.hasPrefix("/private/")
+            || lower.hasPrefix("/system/")
+            || lower.hasPrefix("/opt/")
+            || lower.hasPrefix("/usr/")
+            || lower.hasPrefix("/cores")
+            || lower.hasPrefix("/users/shared/")
+            || entry.kind == .brew
+            || entry.kind == .system {
+            return false
+        }
+        return lower.contains("/.")
     }
 
     public var safeReclaimableBytes: Int64 {
@@ -255,6 +291,7 @@ public struct ScanSnapshot: Codable, Sendable {
         groups: [MatchedGroup],
         unmappedEntries: [DiskEntry] = [],
         permissionWarning: Bool = false,
+        fullDiskAccess: FullDiskAccessStatus = .unknown,
         brewWarning: String? = nil
     ) {
         self.scannedAt = scannedAt
@@ -265,6 +302,7 @@ public struct ScanSnapshot: Codable, Sendable {
         self.groups = groups.sorted { $0.totalBytes > $1.totalBytes }
         self.unmappedEntries = unmappedEntries
         self.permissionWarning = permissionWarning
+        self.fullDiskAccess = fullDiskAccess
         self.brewWarning = brewWarning
     }
 }

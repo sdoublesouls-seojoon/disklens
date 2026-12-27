@@ -567,4 +567,175 @@ struct DiskLensCoreTests {
         let brewEntry = DiskEntry(name: "pkg.dmg", path: "/tmp/pkg.dmg", bytes: 100, kind: .brew, safety: .safe)
         #expect(DiskMatcher.entryNote(for: brewEntry).contains("이전 버전 설치본"))
     }
+
+    @Test("dynamic scan discovers full ~/Library, ~/.*, and system roots while protecting Apple databases and deduplicating brew")
+    func fullSystemDataDynamicScan() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("disklens-fullscan-\(UUID().uuidString)")
+        let fakeHome = root.appendingPathComponent("Home")
+        let fakeSysLib = root.appendingPathComponent("SystemLibrary")
+        let fakeVar = root.appendingPathComponent("PrivateVar")
+        let fakeShared = root.appendingPathComponent("UsersShared")
+        let fakeAssets = root.appendingPathComponent("AssetsV2")
+        let fakeOpt = root.appendingPathComponent("opt")
+        defer { try? fm.removeItem(at: root) }
+
+        func writePayload(_ dir: URL, mb: Int, fileName: String = "payload.bin") throws {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let data = Data(count: mb * 1_000_000)
+            try data.write(to: dir.appendingPathComponent(fileName))
+        }
+
+        // User ~/Library dynamic areas (previously omitted!)
+        try writePayload(fakeHome.appendingPathComponent("Library/Developer/Xcode/DerivedData"), mb: 12)
+        try writePayload(fakeHome.appendingPathComponent("Library/Developer/Xcode/Archives"), mb: 11)
+        try writePayload(fakeHome.appendingPathComponent("Library/Developer/Xcode/UserData"), mb: 11)
+        try writePayload(fakeHome.appendingPathComponent("Library/Developer/CoreSimulator/Caches"), mb: 11)
+        try writePayload(fakeHome.appendingPathComponent("Library/Developer/CoreSimulator/Devices"), mb: 13)
+        try writePayload(fakeHome.appendingPathComponent("Library/Containers/com.docker.docker"), mb: 15)
+        try writePayload(fakeHome.appendingPathComponent("Library/Containers/com.apple.Notes"), mb: 12)
+        try writePayload(fakeHome.appendingPathComponent("Library/Group Containers/UBF8T346G9.com.microsoft.VSCode"), mb: 11)
+        try writePayload(fakeHome.appendingPathComponent("Library/Group Containers/group.com.apple.notes"), mb: 14)
+        try writePayload(fakeHome.appendingPathComponent("Library/Logs/OrphanLogger"), mb: 11)
+        try writePayload(fakeHome.appendingPathComponent("Library/Saved Application State/org.example.viewer.savedState"), mb: 11)
+        try writePayload(fakeHome.appendingPathComponent("Library/CloudStorage/GoogleDrive-user"), mb: 12)
+        try writePayload(fakeHome.appendingPathComponent("Library/Unity"), mb: 11)
+
+        // Home ~/.* dynamic hidden folders (previously omitted!)
+        try writePayload(fakeHome.appendingPathComponent(".cargo"), mb: 14)
+        try writePayload(fakeHome.appendingPathComponent(".local"), mb: 12)
+        try writePayload(fakeHome.appendingPathComponent(".ssh"), mb: 11)
+        try writePayload(fakeHome.appendingPathComponent(".Trash"), mb: 20) // Must be skipped!
+
+        // System roots + /opt/homebrew deduplication against brew cleanup
+        try writePayload(fakeSysLib.appendingPathComponent("Developer"), mb: 15)
+        try writePayload(fakeVar.appendingPathComponent("vm"), mb: 16)
+        try writePayload(fakeShared.appendingPathComponent("Epic Games"), mb: 12)
+        try writePayload(fakeAssets, mb: 13)
+        let fakeHomebrew = fakeOpt.appendingPathComponent("homebrew")
+        try writePayload(fakeHomebrew, mb: 30)
+
+        let fakeBrew = root.appendingPathComponent("fake-brew.sh")
+        let oldKegPath = fakeHomebrew.appendingPathComponent("Cellar/foo/1.0").path
+        try """
+        #!/bin/sh
+        echo "Would remove: \(oldKegPath) (12MB)"
+        """.write(to: fakeBrew, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBrew.path)
+
+        let snap = DiskScanner.scan(
+            homeDirectory: fakeHome.path,
+            includeApplications: false,
+            includeBrew: true,
+            includeSystemRoots: true,
+            systemRoots: SystemScanRoots(
+                systemLibrary: fakeSysLib.path,
+                systemVar: fakeVar.path,
+                sharedUsers: fakeShared.path,
+                systemAssetsPaths: [fakeAssets.path],
+                packagePrefixes: [fakeOpt.path]
+            ),
+            brewExecutablePath: fakeBrew.path
+        )
+
+        let allEntries = snap.groups.flatMap(\.entries)
+
+        // .Trash must never be included in System Data scan
+        #expect(!allEntries.contains { $0.path.hasSuffix("/.Trash") })
+        #expect(DiskMatcher.isProtected(path: fakeHome.appendingPathComponent(".Trash").path, homeDirectory: fakeHome.path))
+
+        // Dynamic hidden folders discovered as .review (and .omlx as .keep, .agents protected)
+        #expect(snap.groups.contains { $0.name == ".cargo" && $0.safety == .review })
+        #expect(snap.groups.contains { $0.name == ".local" && $0.safety == .review })
+        #expect(allEntries.contains { $0.name == ".ssh" && $0.safety == .keep })
+        #expect(DiskMatcher.classifySafety(name: ".omlx", kind: .hidden, matchedApp: nil) == .keep)
+        #expect(DiskMatcher.isProtected(path: fakeHome.appendingPathComponent(".agents/skills").path, homeDirectory: fakeHome.path))
+        #expect(DiskMatcher.isProtected(path: fakeHome.appendingPathComponent(".gemini").path, homeDirectory: fakeHome.path))
+        #expect(snap.homeHiddenBytes > 0)
+        #expect(snap.macosSystemDataBytes > 0)
+        #expect(snap.macosSystemDataBytes + snap.homeHiddenBytes == snap.systemDataTotalBytes)
+
+        // Dynamic ~/Library subfolders discovered & classified accurately
+        #expect(snap.groups.contains { $0.name == "Xcode 빌드 캐시" && $0.safety == .safe })
+        #expect(snap.groups.contains { $0.name == "Xcode 개발 데이터" })
+        #expect(DiskMatcher.isProtected(path: fakeHome.appendingPathComponent("Library/Developer/Xcode/UserData").path, homeDirectory: fakeHome.path))
+        #expect(DiskMatcher.isProtected(path: fakeHome.appendingPathComponent("Library/Containers/com.apple.Notes").path, homeDirectory: fakeHome.path))
+        #expect(DiskMatcher.isProtected(path: fakeHome.appendingPathComponent("Library/Group Containers/group.com.apple.notes").path, homeDirectory: fakeHome.path))
+        #expect(snap.groups.contains { $0.id == "system:apple-user-library" && $0.safety == .keep })
+        #expect(snap.groups.contains { $0.id == "system:cloud-storage" && $0.safety == .keep })
+        #expect(snap.groups.contains { $0.name == "OrphanLogger" && $0.safety == .safe })
+        #expect(snap.groups.contains { $0.name == "Unity" && $0.safety == .review })
+
+        // System roots & brew prefix deduplication (30MB physical - 12MB brew cleanup >= 10MB remaining)
+        #expect(snap.groups.contains { $0.id == "system:macos-system" && $0.safety == .keep })
+        let brewEntryInOpt = allEntries.first { $0.path.hasSuffix("/opt/homebrew") }
+        #expect(brewEntryInOpt != nil)
+        #expect(brewEntryInOpt!.bytes < 25_000_000)
+
+        // Verify Group Container & SavedState & Xcode matching when apps are present
+        let sampleApps = [
+            AppInfo(name: "Xcode", path: "/Applications/Xcode.app", bundleId: "com.apple.dt.Xcode", bytes: 100),
+            AppInfo(name: "Visual Studio Code", path: "/Applications/Visual Studio Code.app", bundleId: "com.microsoft.VSCode", bytes: 100),
+            AppInfo(name: "Docker", path: "/Applications/Docker.app", bundleId: "com.docker.docker", bytes: 100),
+            AppInfo(name: "Viewer", path: "/Applications/Viewer.app", bundleId: "org.example.viewer", bytes: 100),
+        ]
+        #expect(DiskMatcher.matchApp(forFolderName: "UBF8T346G9.com.microsoft.VSCode", folderPath: "\(fakeHome.path)/Library/Group Containers/UBF8T346G9.com.microsoft.VSCode", apps: sampleApps)?.app.name == "Visual Studio Code")
+        #expect(DiskMatcher.matchApp(forFolderName: "group.com.docker", folderPath: "\(fakeHome.path)/Library/Group Containers/group.com.docker", apps: sampleApps)?.app.name == "Docker")
+        #expect(DiskMatcher.matchApp(forFolderName: "org.example.viewer.savedState", folderPath: "\(fakeHome.path)/Library/Saved Application State/org.example.viewer.savedState", apps: sampleApps)?.app.name == "Viewer")
+        #expect(DiskMatcher.matchApp(forFolderName: "DerivedData", folderPath: "\(fakeHome.path)/Library/Developer/Xcode/DerivedData", apps: sampleApps)?.app.name == "Xcode")
+    }
+
+    @Test("checkFullDiskAccess distinguishes granted, denied, and unknown probe directories")
+    func fullDiskAccessDetection() throws {
+        guard getuid() != 0 else { return }
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("disklens-fda-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+
+        // No probe directories exist -> .unknown
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        #expect(DiskScanner.checkFullDiskAccess(homeDirectory: root.path) == .unknown)
+
+        // Readable probe directory -> .granted
+        let safariDir = root.appendingPathComponent("Library/Safari")
+        try fm.createDirectory(at: safariDir, withIntermediateDirectories: true)
+        #expect(DiskScanner.checkFullDiskAccess(homeDirectory: root.path) == .granted)
+
+        // Restricted probe directory -> .denied & scan sets permissionWarning
+        let mailDir = root.appendingPathComponent("Library/Mail")
+        try fm.createDirectory(at: mailDir, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: mailDir.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mailDir.path) }
+
+        #expect(DiskScanner.checkFullDiskAccess(homeDirectory: root.path) == .denied)
+        let snap = DiskScanner.scan(
+            homeDirectory: root.path,
+            includeApplications: false,
+            includeBrew: false,
+            includeSystemRoots: false
+        )
+        #expect(snap.fullDiskAccess == .denied)
+        #expect(snap.permissionWarning == true)
+    }
+
+    @Test("an inaccessible parent denies a probe even when another probe is readable")
+    func fullDiskAccessRestrictedParent() throws {
+        guard getuid() != 0 else { return }
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("disklens-fda-\(UUID().uuidString)")
+        let parent = root.appendingPathComponent("restricted")
+        let child = parent.appendingPathComponent("child")
+        let missing = root.appendingPathComponent("missing")
+        try fm.createDirectory(at: child, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: parent.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: parent.path) }
+
+        #expect(DiskScanner.checkFullDiskAccess(probePaths: [missing.path]) == .unknown)
+        #expect(DiskScanner.checkFullDiskAccess(probePaths: [root.path, missing.path]) == .granted)
+        #expect(DiskScanner.checkFullDiskAccess(probePaths: [root.path, child.path]) == .denied)
+    }
 }

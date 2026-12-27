@@ -25,6 +25,46 @@ public enum DiskLensError: Error, LocalizedError, Sendable {
     }
 }
 
+public struct SystemScanRoots: Sendable {
+    public let systemLibrary: String
+    public let systemVar: String
+    public let sharedUsers: String
+    public let systemAssetsPaths: [String]
+    public let packagePrefixes: [String]
+
+    public static let macOSDefault = SystemScanRoots(
+        systemLibrary: "/Library",
+        systemVar: "/private/var",
+        sharedUsers: "/Users/Shared",
+        systemAssetsPaths: [
+            "/System/Library/AssetsV2",
+            "/System/Library/PreinstalledAssetsV2",
+            "/System/Library/Assets",
+            "/System/Library/Caches",
+            "/System/Library/Speech",
+            "/cores",
+        ],
+        packagePrefixes: [
+            "/opt",
+            "/usr/local",
+        ]
+    )
+
+    public init(
+        systemLibrary: String = "/Library",
+        systemVar: String = "/private/var",
+        sharedUsers: String = "/Users/Shared",
+        systemAssetsPaths: [String] = [],
+        packagePrefixes: [String] = []
+    ) {
+        self.systemLibrary = systemLibrary
+        self.systemVar = systemVar
+        self.sharedUsers = sharedUsers
+        self.systemAssetsPaths = systemAssetsPaths
+        self.packagePrefixes = packagePrefixes
+    }
+}
+
 public enum DiskScanner {
     public static let minimumEntryBytes: Int64 = 10_000_000 // 10 MB (SI, Finder 기준 통일)
 
@@ -86,91 +126,492 @@ public enum DiskScanner {
         return nil
     }
 
+    public static func checkFullDiskAccess(
+        homeDirectory: String = NSHomeDirectory(),
+        probePaths: [String]? = nil
+    ) -> FullDiskAccessStatus {
+        let normalizedHome = (homeDirectory as NSString).standardizingPath
+        let realHome = (NSHomeDirectory() as NSString).standardizingPath
+
+        let candidates: [String]
+        if let probePaths {
+            candidates = probePaths
+        } else {
+            var defaults = [
+                "\(normalizedHome)/Library/Safari",
+                "\(normalizedHome)/Library/Mail",
+                "\(normalizedHome)/Library/Messages",
+                "\(normalizedHome)/Library/Cookies",
+            ]
+            if normalizedHome == realHome {
+                defaults.append("/Library/Application Support/com.apple.TCC")
+            }
+            candidates = defaults
+        }
+
+        var sawReadableProbe = false
+        for path in candidates {
+            // FileManager can report a missing path when an ancestor denies access.
+            if let directory = opendir(path) {
+                closedir(directory)
+                sawReadableProbe = true
+            } else if errno == EACCES || errno == EPERM {
+                return .denied
+            }
+        }
+        return sawReadableProbe ? .granted : .unknown
+    }
+
+    private struct ScanTask: Sendable {
+        let url: URL
+        let name: String
+        let kind: EntryKind
+        let fallbackTag: String?
+        let checkAppsSubfolder: Bool
+        let isUserOwned: Bool
+        let subtractPrefixBrewBytes: Bool
+    }
+
     public static func scan(
         homeDirectory: String = NSHomeDirectory(),
         includeApplications: Bool = true,
         includeBrew: Bool = true,
+        includeSystemRoots: Bool? = nil,
+        systemRoots: SystemScanRoots = .macOSDefault,
         brewExecutablePath: String? = nil
     ) -> ScanSnapshot {
         let fm = FileManager.default
+        let normalizedHome = (homeDirectory as NSString).standardizingPath
+        let realHome = (NSHomeDirectory() as NSString).standardizingPath
+        let shouldScanSystem = includeSystemRoots ?? (normalizedHome == realHome)
+
         let volumeInfo = volumeCapacity(for: "/")
-        let apps = includeApplications ? scanApps(homeDirectory: homeDirectory) : []
-        let brewItems: [BrewItem]
-        var brewWarning: String?
+
+        // Run brew dry-run concurrently with app & directory discovery so subprocess latency overlaps
+        let brewGroup = DispatchGroup()
+        let brewBox = LockedValue<(items: [BrewItem], warning: String?)>(([], nil))
         if includeBrew {
-            do {
-                brewItems = try brewPreviewThrowing(brewPath: brewExecutablePath)
-            } catch {
-                brewItems = []
-                brewWarning = error.localizedDescription
+            brewGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { brewGroup.leave() }
+                do {
+                    let items = try brewPreviewThrowing(brewPath: brewExecutablePath)
+                    brewBox.set((items, nil))
+                } catch {
+                    brewBox.set(([], error.localizedDescription))
+                }
             }
-        } else {
-            brewItems = []
         }
+
+        let apps = includeApplications ? scanApps(homeDirectory: normalizedHome) : []
 
         var permissionWarning = false
-        var scanTasks: [(url: URL, name: String, kind: EntryKind, fallbackTag: String?, checkAppsSubfolder: Bool)] = []
+        var scanTasks: [ScanTask] = []
 
-        // 1. ~/Library/Caches
-        let cachesURL = URL(fileURLWithPath: "\(homeDirectory)/Library/Caches")
-        if fm.fileExists(atPath: cachesURL.path) {
+        func listDirectory(_ url: URL, skipHidden: Bool, isUserOwned: Bool) -> [URL]? {
+            guard fm.fileExists(atPath: url.path) else { return nil }
+            let opts: FileManager.DirectoryEnumerationOptions = skipHidden ? [.skipsHiddenFiles] : []
             do {
-                let items = try fm.contentsOfDirectory(at: cachesURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-                for url in items {
-                    // Homebrew는 brewItems로 별도 집계하므로 중복 제외
-                    if url.lastPathComponent == "Homebrew" { continue }
-                    scanTasks.append((url, url.lastPathComponent, .cache, "캐시", false))
-                }
+                return try fm.contentsOfDirectory(
+                    at: url,
+                    includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                    options: opts
+                )
             } catch {
-                if isPermissionError(error) { permissionWarning = true }
+                if isUserOwned && isPermissionError(error) {
+                    permissionWarning = true
+                }
+                return nil
             }
         }
 
-        // 2. ~/Library/Application Support
-        let appSupportURL = URL(fileURLWithPath: "\(homeDirectory)/Library/Application Support")
-        if fm.fileExists(atPath: appSupportURL.path) {
-            do {
-                let items = try fm.contentsOfDirectory(at: appSupportURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-                for url in items {
-                    scanTasks.append((url, url.lastPathComponent, .data, "앱 데이터", false))
+        func isSymlink(_ url: URL) -> Bool {
+            (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true
+        }
+
+        // 1. ~/Library/* — Full dynamic scan of User Library
+        let userLibraryURL = URL(fileURLWithPath: "\(normalizedHome)/Library")
+        if let libChildren = listDirectory(userLibraryURL, skipHidden: true, isUserOwned: true) {
+            for libItem in libChildren where !isSymlink(libItem) {
+                let dirName = libItem.lastPathComponent
+                let lowerDir = dirName.lowercased()
+
+                switch lowerDir {
+                case "caches":
+                    if let items = listDirectory(libItem, skipHidden: true, isUserOwned: true) {
+                        for url in items where !isSymlink(url) {
+                            // Homebrew는 brewItems로 별도 집계하므로 중복 제외
+                            if url.lastPathComponent == "Homebrew" { continue }
+                            scanTasks.append(ScanTask(
+                                url: url,
+                                name: url.lastPathComponent,
+                                kind: .cache,
+                                fallbackTag: "캐시",
+                                checkAppsSubfolder: false,
+                                isUserOwned: true,
+                                subtractPrefixBrewBytes: false
+                            ))
+                        }
+                    }
+
+                case "application support":
+                    if let items = listDirectory(libItem, skipHidden: true, isUserOwned: true) {
+                        for url in items where !isSymlink(url) {
+                            scanTasks.append(ScanTask(
+                                url: url,
+                                name: url.lastPathComponent,
+                                kind: .data,
+                                fallbackTag: "앱 데이터",
+                                checkAppsSubfolder: false,
+                                isUserOwned: true,
+                                subtractPrefixBrewBytes: false
+                            ))
+                        }
+                    }
+
+                case "containers":
+                    if let items = listDirectory(libItem, skipHidden: true, isUserOwned: true) {
+                        for url in items where !isSymlink(url) {
+                            scanTasks.append(ScanTask(
+                                url: url,
+                                name: url.lastPathComponent,
+                                kind: .data,
+                                fallbackTag: "앱 컨테이너",
+                                checkAppsSubfolder: false,
+                                isUserOwned: true,
+                                subtractPrefixBrewBytes: false
+                            ))
+                        }
+                    }
+
+                case "group containers":
+                    if let items = listDirectory(libItem, skipHidden: true, isUserOwned: true) {
+                        for url in items where !isSymlink(url) {
+                            scanTasks.append(ScanTask(
+                                url: url,
+                                name: url.lastPathComponent,
+                                kind: .data,
+                                fallbackTag: "그룹 컨테이너",
+                                checkAppsSubfolder: false,
+                                isUserOwned: true,
+                                subtractPrefixBrewBytes: false
+                            ))
+                        }
+                    }
+
+                case "developer":
+                    if let devItems = listDirectory(libItem, skipHidden: true, isUserOwned: true) {
+                        for devChild in devItems where !isSymlink(devChild) {
+                            let devLower = devChild.lastPathComponent.lowercased()
+                            if devLower == "xcode", let xcodeItems = listDirectory(devChild, skipHidden: true, isUserOwned: true) {
+                                for xChild in xcodeItems where !isSymlink(xChild) {
+                                    let xName = xChild.lastPathComponent
+                                    let xLower = xName.lowercased()
+                                    if xLower == "deriveddata" {
+                                        scanTasks.append(ScanTask(url: xChild, name: "Xcode DerivedData", kind: .cache, fallbackTag: "빌드 캐시", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                                    } else if xLower == "documentationcache" {
+                                        scanTasks.append(ScanTask(url: xChild, name: "Xcode 문서 캐시", kind: .cache, fallbackTag: "문서 캐시", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                                    } else if xLower == "archives" {
+                                        scanTasks.append(ScanTask(url: xChild, name: "Xcode Archives", kind: .data, fallbackTag: "배포 아카이브", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                                    } else if xLower == "userdata" {
+                                        scanTasks.append(ScanTask(url: xChild, name: "Xcode 사용자 설정", kind: .data, fallbackTag: "Xcode 설정", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                                    } else if xLower.contains("devicesupport") {
+                                        scanTasks.append(ScanTask(url: xChild, name: "Xcode \(xName)", kind: .data, fallbackTag: "기기 디버그 심볼", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                                    } else {
+                                        scanTasks.append(ScanTask(url: xChild, name: "Xcode \(xName)", kind: .data, fallbackTag: "Xcode 데이터", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                                    }
+                                }
+                            } else if devLower == "coresimulator", let simItems = listDirectory(devChild, skipHidden: true, isUserOwned: true) {
+                                for sChild in simItems where !isSymlink(sChild) {
+                                    let sName = sChild.lastPathComponent
+                                    let sLower = sName.lowercased()
+                                    if sLower == "caches" {
+                                        scanTasks.append(ScanTask(url: sChild, name: "CoreSimulator 캐시", kind: .cache, fallbackTag: "시뮬레이터 캐시", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                                    } else if sLower == "devices" {
+                                        scanTasks.append(ScanTask(url: sChild, name: "iOS·watchOS 시뮬레이터 기기", kind: .data, fallbackTag: "시뮬레이터 기기", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                                    } else {
+                                        scanTasks.append(ScanTask(url: sChild, name: "CoreSimulator \(sName)", kind: .data, fallbackTag: "시뮬레이터", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                                    }
+                                }
+                            } else {
+                                scanTasks.append(ScanTask(
+                                    url: devChild,
+                                    name: devChild.lastPathComponent,
+                                    kind: .data,
+                                    fallbackTag: "개발 도구",
+                                    checkAppsSubfolder: false,
+                                    isUserOwned: true,
+                                    subtractPrefixBrewBytes: false
+                                ))
+                            }
+                        }
+                    }
+
+                case "logs":
+                    if let items = listDirectory(libItem, skipHidden: true, isUserOwned: true) {
+                        for url in items where !isSymlink(url) {
+                            scanTasks.append(ScanTask(
+                                url: url,
+                                name: url.lastPathComponent,
+                                kind: .cache,
+                                fallbackTag: "로그",
+                                checkAppsSubfolder: false,
+                                isUserOwned: true,
+                                subtractPrefixBrewBytes: false
+                            ))
+                        }
+                    }
+
+                case "saved application state":
+                    if let items = listDirectory(libItem, skipHidden: true, isUserOwned: true) {
+                        for url in items where !isSymlink(url) {
+                            scanTasks.append(ScanTask(
+                                url: url,
+                                name: url.lastPathComponent,
+                                kind: .cache,
+                                fallbackTag: "창 복원 상태",
+                                checkAppsSubfolder: false,
+                                isUserOwned: true,
+                                subtractPrefixBrewBytes: false
+                            ))
+                        }
+                    }
+
+                case "httpstorages", "webkit":
+                    if let items = listDirectory(libItem, skipHidden: true, isUserOwned: true) {
+                        let tag = lowerDir == "webkit" ? "웹 데이터" : "HTTP 저장소"
+                        for url in items where !isSymlink(url) {
+                            scanTasks.append(ScanTask(
+                                url: url,
+                                name: url.lastPathComponent,
+                                kind: .data,
+                                fallbackTag: tag,
+                                checkAppsSubfolder: false,
+                                isUserOwned: true,
+                                subtractPrefixBrewBytes: false
+                            ))
+                        }
+                    }
+
+                case "cloudstorage":
+                    if let items = listDirectory(libItem, skipHidden: true, isUserOwned: true) {
+                        for url in items where !isSymlink(url) {
+                            scanTasks.append(ScanTask(
+                                url: url,
+                                name: url.lastPathComponent,
+                                kind: .data,
+                                fallbackTag: "클라우드 동기화",
+                                checkAppsSubfolder: false,
+                                isUserOwned: true,
+                                subtractPrefixBrewBytes: false
+                            ))
+                        }
+                    }
+
+                case "android":
+                    scanTasks.append(ScanTask(
+                        url: libItem,
+                        name: "Android SDK",
+                        kind: .data,
+                        fallbackTag: nil,
+                        checkAppsSubfolder: false,
+                        isUserOwned: true,
+                        subtractPrefixBrewBytes: false
+                    ))
+
+                default:
+                    scanTasks.append(ScanTask(
+                        url: libItem,
+                        name: dirName,
+                        kind: .data,
+                        fallbackTag: "라이브러리",
+                        checkAppsSubfolder: false,
+                        isUserOwned: true,
+                        subtractPrefixBrewBytes: false
+                    ))
                 }
-            } catch {
-                if isPermissionError(error) { permissionWarning = true }
             }
         }
 
-        // 3. ~/Library/Android & selected home hidden/cache folders
-        let extraPaths: [(name: String, path: String, kind: EntryKind, fallbackTag: String?)] = [
-            ("Android SDK", "\(homeDirectory)/Library/Android", .data, nil),
-            ("Android 가상 기기(AVD)", "\(homeDirectory)/.android/avd", .data, "AVD 이미지"),
-            ("Android 빌드·도구 캐시", "\(homeDirectory)/.android/cache", .cache, "도구 캐시"),
-            (".lmstudio", "\(homeDirectory)/.lmstudio", .hidden, nil),
-            ("Gradle 캐시", "\(homeDirectory)/.gradle/caches", .cache, "빌드 캐시"),
-            ("Gradle Wrapper 배포판", "\(homeDirectory)/.gradle/wrapper/dists", .cache, "빌드 캐시"),
-            ("Gradle 데몬", "\(homeDirectory)/.gradle/daemon", .data, "데몬 상태·로그"),
-            (".cache", "\(homeDirectory)/.cache", .hidden, nil),
-            (".npm", "\(homeDirectory)/.npm", .hidden, nil),
-            (".docker", "\(homeDirectory)/.docker", .hidden, nil),
-            (".ollama", "\(homeDirectory)/.ollama", .hidden, nil),
-        ]
+        // 2. ~/.* — Full dynamic scan of Home hidden folders & files
+        let homeURL = URL(fileURLWithPath: normalizedHome)
+        let ignoredHomeDotItems: Set<String> = [".trash", ".ds_store", ".cfusertextencoding", ".localized"]
+        if let homeChildren = listDirectory(homeURL, skipHidden: false, isUserOwned: true) {
+            for homeItem in homeChildren {
+                let itemName = homeItem.lastPathComponent
+                guard itemName.hasPrefix(".") else { continue }
+                let lowerItem = itemName.lowercased()
+                if ignoredHomeDotItems.contains(lowerItem) { continue }
+                if isSymlink(homeItem) { continue }
 
-        for extra in extraPaths {
-            let url = URL(fileURLWithPath: extra.path)
-            guard fm.fileExists(atPath: url.path) else { continue }
-            scanTasks.append((url, extra.name, extra.kind, extra.fallbackTag, extra.kind == .hidden))
+                if lowerItem == ".android" {
+                    if let subs = listDirectory(homeItem, skipHidden: false, isUserOwned: true) {
+                        for sub in subs where !isSymlink(sub) {
+                            let subName = sub.lastPathComponent
+                            let subLower = subName.lowercased()
+                            if subLower == ".ds_store" { continue }
+                            if DiskMatcher.isProtected(path: sub.path, homeDirectory: normalizedHome) { continue }
+                            if subLower == "avd" {
+                                scanTasks.append(ScanTask(url: sub, name: "Android 가상 기기(AVD)", kind: .data, fallbackTag: "AVD 이미지", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                            } else if subLower == "cache" {
+                                scanTasks.append(ScanTask(url: sub, name: "Android 빌드·도구 캐시", kind: .cache, fallbackTag: "도구 캐시", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                            } else if subLower == "build-cache" {
+                                scanTasks.append(ScanTask(url: sub, name: "Android build-cache", kind: .cache, fallbackTag: "도구 캐시", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                            } else {
+                                scanTasks.append(ScanTask(url: sub, name: ".android/\(subName)", kind: .data, fallbackTag: "Android 데이터", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                            }
+                        }
+                    }
+                } else if lowerItem == ".gradle" {
+                    if let subs = listDirectory(homeItem, skipHidden: false, isUserOwned: true) {
+                        for sub in subs where !isSymlink(sub) {
+                            let subName = sub.lastPathComponent
+                            let subLower = subName.lowercased()
+                            if subLower == ".ds_store" { continue }
+                            if DiskMatcher.isProtected(path: sub.path, homeDirectory: normalizedHome) { continue }
+                            if subLower == "caches" {
+                                scanTasks.append(ScanTask(url: sub, name: "Gradle 캐시", kind: .cache, fallbackTag: "빌드 캐시", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                            } else if subLower == "wrapper" {
+                                let dists = sub.appendingPathComponent("dists")
+                                if fm.fileExists(atPath: dists.path) {
+                                    scanTasks.append(ScanTask(url: dists, name: "Gradle Wrapper 배포판", kind: .cache, fallbackTag: "빌드 캐시", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                                } else {
+                                    scanTasks.append(ScanTask(url: sub, name: "Gradle Wrapper", kind: .cache, fallbackTag: "빌드 캐시", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                                }
+                            } else if subLower == "daemon" {
+                                scanTasks.append(ScanTask(url: sub, name: "Gradle 데몬", kind: .data, fallbackTag: "데몬 상태·로그", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                            } else if subLower == "jdks" {
+                                scanTasks.append(ScanTask(url: sub, name: "Gradle JDK 툴체인", kind: .data, fallbackTag: "JDK 런타임", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                            } else {
+                                scanTasks.append(ScanTask(url: sub, name: ".gradle/\(subName)", kind: .data, fallbackTag: "Gradle 데이터", checkAppsSubfolder: false, isUserOwned: true, subtractPrefixBrewBytes: false))
+                            }
+                        }
+                    }
+                } else {
+                    scanTasks.append(ScanTask(
+                        url: homeItem,
+                        name: itemName,
+                        kind: .hidden,
+                        fallbackTag: "숨김 폴더",
+                        checkAppsSubfolder: true,
+                        isUserOwned: true,
+                        subtractPrefixBrewBytes: false
+                    ))
+                }
+            }
         }
 
-        // 병렬로 디렉토리 용량 계산 및 매칭 수행
-        struct TaskScanOutcome: Sendable {
-            let entry: DiskEntry?
+        // 3. System-wide Data volume roots (/Library, /private/var, /Users/Shared, /System/Library/AssetsV2, /opt, /usr/local)
+        if shouldScanSystem {
+            let sysLibURL = URL(fileURLWithPath: systemRoots.systemLibrary)
+            if let sysLibItems = listDirectory(sysLibURL, skipHidden: true, isUserOwned: false) {
+                for item in sysLibItems where !isSymlink(item) {
+                    scanTasks.append(ScanTask(
+                        url: item,
+                        name: "/Library/\(item.lastPathComponent)",
+                        kind: .system,
+                        fallbackTag: "공용 라이브러리",
+                        checkAppsSubfolder: false,
+                        isUserOwned: false,
+                        subtractPrefixBrewBytes: false
+                    ))
+                }
+            }
+
+            let sysVarURL = URL(fileURLWithPath: systemRoots.systemVar)
+            if let sysVarItems = listDirectory(sysVarURL, skipHidden: true, isUserOwned: false) {
+                for item in sysVarItems where !isSymlink(item) {
+                    scanTasks.append(ScanTask(
+                        url: item,
+                        name: "/private/var/\(item.lastPathComponent)",
+                        kind: .system,
+                        fallbackTag: "시스템 런타임·캐시",
+                        checkAppsSubfolder: false,
+                        isUserOwned: false,
+                        subtractPrefixBrewBytes: false
+                    ))
+                }
+            }
+
+            let sharedURL = URL(fileURLWithPath: systemRoots.sharedUsers)
+            if let sharedItems = listDirectory(sharedURL, skipHidden: true, isUserOwned: false) {
+                for item in sharedItems where !isSymlink(item) {
+                    let isProt = DiskMatcher.isKeepProtectedContent(path: item.path, homeDirectory: normalizedHome)
+                    scanTasks.append(ScanTask(
+                        url: item,
+                        name: "/Users/Shared/\(item.lastPathComponent)",
+                        kind: isProt ? .system : .data,
+                        fallbackTag: "공용 사용자 데이터",
+                        checkAppsSubfolder: false,
+                        isUserOwned: false,
+                        subtractPrefixBrewBytes: false
+                    ))
+                }
+            }
+
+            for assetPath in systemRoots.systemAssetsPaths {
+                let assetURL = URL(fileURLWithPath: assetPath)
+                guard fm.fileExists(atPath: assetURL.path), !isSymlink(assetURL) else { continue }
+                scanTasks.append(ScanTask(
+                    url: assetURL,
+                    name: assetPath,
+                    kind: .system,
+                    fallbackTag: "macOS 시스템 자산",
+                    checkAppsSubfolder: false,
+                    isUserOwned: false,
+                    subtractPrefixBrewBytes: false
+                ))
+            }
+
+            for pkgPrefix in systemRoots.packagePrefixes {
+                let prefixURL = URL(fileURLWithPath: pkgPrefix)
+                if let pkgItems = listDirectory(prefixURL, skipHidden: true, isUserOwned: false) {
+                    for item in pkgItems where !isSymlink(item) {
+                        scanTasks.append(ScanTask(
+                            url: item,
+                            name: item.path,
+                            kind: .system,
+                            fallbackTag: "패키지·개발 도구",
+                            checkAppsSubfolder: false,
+                            isUserOwned: false,
+                            subtractPrefixBrewBytes: true
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 병렬로 디렉토리 용량 계산 수행
+        struct RawTaskSize: Sendable {
+            let task: ScanTask
+            let bytes: Int64
             let hadPermissionError: Bool
         }
 
-        let outcomes = parallelMap(scanTasks) { task -> TaskScanOutcome in
+        let rawOutcomes = parallelMap(scanTasks) { task -> RawTaskSize in
             let sizeInfo = directorySize(at: task.url)
-            guard sizeInfo.bytes >= minimumEntryBytes else {
-                return TaskScanOutcome(entry: nil, hadPermissionError: sizeInfo.hadPermissionError)
+            return RawTaskSize(task: task, bytes: sizeInfo.bytes, hadPermissionError: sizeInfo.hadPermissionError)
+        }
+
+        brewGroup.wait()
+        let (brewItems, brewWarning) = brewBox.get()
+
+        if rawOutcomes.contains(where: { $0.task.isUserOwned && $0.hadPermissionError }) {
+            permissionWarning = true
+        }
+
+        var entries: [DiskEntry] = []
+        for outcome in rawOutcomes {
+            let task = outcome.task
+            var effectiveBytes = outcome.bytes
+            if task.subtractPrefixBrewBytes && !brewItems.isEmpty {
+                let prefix = (task.url.path as NSString).standardizingPath + "/"
+                let duplicateBrewBytes = brewItems
+                    .filter { (($0.path as NSString).standardizingPath).hasPrefix(prefix) }
+                    .reduce(Int64(0)) { $0 + $1.bytes }
+                effectiveBytes = max(0, effectiveBytes - duplicateBrewBytes)
             }
+            guard effectiveBytes >= minimumEntryBytes else { continue }
 
             var appsSub: [String] = []
             if task.checkAppsSubfolder {
@@ -180,39 +621,43 @@ public enum DiskScanner {
                 }
             }
 
-            let match = DiskMatcher.matchApp(
-                forFolderName: task.url.lastPathComponent,
-                folderPath: task.url.path,
-                apps: apps,
-                appsSubfolderNames: appsSub
-            )
+            let match = task.kind == .system
+                ? nil
+                : DiskMatcher.matchApp(
+                    forFolderName: task.url.lastPathComponent,
+                    folderPath: task.url.path,
+                    apps: apps,
+                    appsSubfolderNames: appsSub
+                )
             let safety = DiskMatcher.classifySafety(
                 name: task.url.lastPathComponent,
                 kind: task.kind,
                 matchedApp: match?.app,
-                isPartial: sizeInfo.hadPermissionError
+                isPartial: outcome.hadPermissionError,
+                path: task.url.path,
+                homeDirectory: normalizedHome
             )
             let entry = DiskEntry(
                 name: task.name,
                 path: task.url.path,
-                bytes: sizeInfo.bytes,
+                bytes: effectiveBytes,
                 kind: task.kind,
                 safety: safety,
                 lastModified: modifiedDate(for: task.url),
                 matchedAppName: match?.app.name,
                 matchTag: match?.tag ?? task.fallbackTag,
-                isPartial: sizeInfo.hadPermissionError
+                isPartial: outcome.hadPermissionError
             )
-            return TaskScanOutcome(entry: entry, hadPermissionError: sizeInfo.hadPermissionError)
+            entries.append(entry)
         }
-
-        if outcomes.contains(where: \.hadPermissionError) {
-            permissionWarning = true
-        }
-        let entries = outcomes.compactMap(\.entry)
 
         let groups = DiskMatcher.buildGroups(entries: entries, brewItems: brewItems, apps: apps)
         let unmapped = entries.filter { $0.matchedAppName == nil }
+
+        let fdaStatus = checkFullDiskAccess(homeDirectory: normalizedHome)
+        if fdaStatus == .denied {
+            permissionWarning = true
+        }
 
         return ScanSnapshot(
             volumeTotalBytes: volumeInfo.total,
@@ -222,6 +667,7 @@ public enum DiskScanner {
             groups: groups,
             unmappedEntries: unmapped,
             permissionWarning: permissionWarning,
+            fullDiskAccess: fdaStatus,
             brewWarning: brewWarning
         )
     }
@@ -693,16 +1139,19 @@ public enum DiskScanner {
     public static func directorySize(at url: URL) -> (bytes: Int64, hadPermissionError: Bool) {
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [
+            .isDirectoryKey,
             .isRegularFileKey,
             .isSymbolicLinkKey,
+            .volumeIdentifierKey,
             .totalFileAllocatedSizeKey,
             .fileAllocatedSizeKey,
             .fileSizeKey,
         ]
-        if let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]),
-           vals.isDirectory != true || vals.isSymbolicLink == true {
-            return (Int64(vals.totalFileAllocatedSize ?? vals.fileSize ?? 0), false)
+        let rootVals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .volumeIdentifierKey, .totalFileAllocatedSizeKey, .fileSizeKey])
+        if let rootVals, rootVals.isDirectory != true || rootVals.isSymbolicLink == true {
+            return (Int64(rootVals.totalFileAllocatedSize ?? rootVals.fileSize ?? 0), false)
         }
+        let rootVolume = rootVals?.volumeIdentifier
         do {
             _ = try fm.contentsOfDirectory(atPath: url.path)
         } catch {
@@ -729,6 +1178,14 @@ public enum DiskScanner {
             do {
                 let vals = try fileURL.resourceValues(forKeys: keys)
                 if vals.isSymbolicLink == true { continue }
+                if let rootVolume,
+                   let fileVol = vals.volumeIdentifier,
+                   !fileVol.isEqual(rootVolume) {
+                    if vals.isDirectory == true {
+                        enumerator.skipDescendants()
+                    }
+                    continue
+                }
                 guard vals.isRegularFile == true else { continue }
                 let size = vals.totalFileAllocatedSize ?? vals.fileAllocatedSize ?? vals.fileSize ?? 0
                 total += Int64(size)
@@ -836,6 +1293,24 @@ private final class LockedFlag: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return flag
+    }
+}
+
+private final class LockedValue<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Value
+    init(_ initial: Value) {
+        self.storage = initial
+    }
+    func set(_ newValue: Value) {
+        lock.lock()
+        storage = newValue
+        lock.unlock()
+    }
+    func get() -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
     }
 }
 

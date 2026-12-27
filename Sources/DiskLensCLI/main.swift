@@ -1,7 +1,7 @@
 import Foundation
 import DiskLensCore
 
-private let cliVersion = "0.1.0"
+private let cliVersion = "0.2.0"
 
 private struct SuccessEnvelope<T: Encodable>: Encodable {
     let ok = true

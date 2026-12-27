@@ -29,5 +29,9 @@ let package = Package(
             dependencies: ["DiskLensCore"],
             path: "Tests/DiskLensCoreTests"
         ),
+        .testTarget(
+            name: "DiskLensAppTests",
+            dependencies: ["DiskLensApp"]
+        ),
     ]
 )

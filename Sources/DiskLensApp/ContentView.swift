@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import DiskLensCore
 
@@ -10,7 +11,9 @@ struct ContentView: View {
             topControlBar
             Divider()
 
-            if vm.isScanning && vm.snapshot == nil {
+            if vm.showPermissionOnboarding {
+                permissionOnboardingView
+            } else if vm.isScanning && vm.snapshot == nil {
                 VStack(spacing: 10) {
                     ProgressView()
                     Text("스캔 중…")
@@ -32,6 +35,12 @@ struct ContentView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .task {
+            vm.openInitialSettingsIfNeeded()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            vm.handleAppDidBecomeActive()
+        }
         .onChange(of: vm.safetyFilter) { _, _ in
             vm.syncSelection()
         }
@@ -88,7 +97,7 @@ struct ContentView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .frame(minWidth: 960, minHeight: 680)
+        .frame(minWidth: vm.showPermissionOnboarding ? 680 : 960, minHeight: 680)
     }
 
     // MARK: - Full-width Header Bar
@@ -113,37 +122,43 @@ struct ContentView: View {
         HStack(spacing: 14) {
             appIconView
 
-            if let snap = vm.snapshot {
+            if let snap = vm.snapshot, !vm.showPermissionOnboarding {
                 HStack(spacing: 14) {
-                    compactMetric("스캔 대상 합계", ByteFormatter.string(from: snap.systemDataTotalBytes), .primary)
+                    compactMetric("시스템 데이터", ByteFormatter.string(from: snap.macosSystemDataBytes), .primary)
+                    compactMetric("홈 숨김(~/.*)", ByteFormatter.string(from: snap.homeHiddenBytes), .secondary)
                     compactMetric("안전", ByteFormatter.string(from: snap.safeReclaimableBytes), .green)
                     compactMetric("Brew", ByteFormatter.string(from: snap.brewTotalBytes), .mint)
                 }
+            } else {
+                Text("DiskLens")
+                    .font(.headline)
             }
 
             Spacer(minLength: 16)
 
-            HStack(spacing: 10) {
-                Picker("분류", selection: $vm.safetyFilter) {
-                    Text("전체").tag(Optional<SafetyLevel>.none)
-                    Text("안전").tag(Optional<SafetyLevel>.some(.safe))
-                    Text("확인").tag(Optional<SafetyLevel>.some(.review))
-                    Text("유지").tag(Optional<SafetyLevel>.some(.keep))
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 240)
+            if !vm.showPermissionOnboarding {
+                HStack(spacing: 10) {
+                    Picker("분류", selection: $vm.safetyFilter) {
+                        Text("전체").tag(Optional<SafetyLevel>.none)
+                        Text("안전").tag(Optional<SafetyLevel>.some(.safe))
+                        Text("확인").tag(Optional<SafetyLevel>.some(.review))
+                        Text("유지").tag(Optional<SafetyLevel>.some(.keep))
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 240)
 
-                Button {
-                    vm.refresh()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .frame(width: 24, height: 24)
+                    Button {
+                        vm.refresh()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.borderless)
+                    .keyboardShortcut("r", modifiers: .command)
+                    .help("다시 스캔 (⌘R)")
+                    .disabled(vm.isBusy)
                 }
-                .buttonStyle(.borderless)
-                .keyboardShortcut("r", modifiers: .command)
-                .help("다시 스캔 (⌘R)")
-                .disabled(vm.isBusy)
             }
         }
         .padding(.horizontal, 18)
@@ -223,24 +238,386 @@ struct ContentView: View {
                 .padding(.vertical, 8)
             }
 
-            if vm.snapshot?.permissionWarning == true {
+            if vm.snapshot?.permissionWarning == true || vm.fullDiskAccess != .granted {
                 Divider()
                 HStack(spacing: 6) {
                     Image(systemName: "lock.fill")
                         .foregroundStyle(.orange)
-                    Text("전체 디스크 접근 권한 필요")
+                    Text(vm.fullDiskAccess == .unknown ? "전체 디스크 접근 권한 미확인" : "일부 폴더 접근 제한")
                         .font(.caption)
                     Spacer()
-                    Button("설정 열기") {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                            NSWorkspace.shared.open(url)
-                        }
+                    Button("권한 설정") {
+                        vm.presentPermissionGuide()
                     }
                     .buttonStyle(.link)
                     .font(.caption)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
+            }
+        }
+    }
+
+    // MARK: - First-Launch Full Disk Access Onboarding
+
+    @State private var isHoveringDragCard = false
+
+    private var permissionOnboardingView: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                VStack(spacing: 8) {
+                    Text("전체 디스크 접근 권한 설정")
+                        .font(.title2.weight(.semibold))
+                        .multilineTextAlignment(.center)
+
+                    Text("보호된 폴더의 용량까지 계산하려면 DiskLens에 접근을 허용해 주세요. 권한 없이도 스캔할 수 있습니다.")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: 620)
+
+                HStack(spacing: 14) {
+                    stepBadge("1", isCompleted: vm.didOpenSettingsFromOnboarding && !vm.accessSettings.requiresManualSelection)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("시스템 설정에서 ‘전체 디스크 접근 권한’을 선택하세요")
+                            .font(.headline)
+                        Text("‘개인정보 보호 및 보안’ 목록 아래쪽에 있습니다.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 12)
+
+                    Button {
+                        vm.openFullDiskAccessSettings()
+                    } label: {
+                        Label(
+                            vm.didOpenSettingsFromOnboarding ? "설정 다시 열기" : "시스템 설정 열기",
+                            systemImage: "arrow.up.forward.app.fill"
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                }
+                .padding(16)
+                .frame(maxWidth: 620)
+                .background(Color(nsColor: .controlBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+
+                VStack(alignment: .leading, spacing: 14) {
+                    if vm.accessSettings.requiresManualSelection {
+                        selectAppStep
+                    } else {
+                        dragAppStep
+                    }
+
+                    HStack {
+                        Text(shortPath(vm.draggableAppBundleURL.path))
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        Spacer()
+                        if vm.accessSettings.requiresManualSelection {
+                            Button("경로 복사") {
+                                vm.copyAppPath()
+                            }
+                            .buttonStyle(.link)
+                            .font(.callout)
+                        }
+                        Button("Finder에서 보기") {
+                            vm.revealCurrentAppInFinder()
+                        }
+                        .buttonStyle(.link)
+                        .font(.callout)
+                    }
+                }
+                .padding(16)
+                .frame(maxWidth: 620, alignment: .leading)
+                .background(Color(nsColor: .controlBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+
+                // Step 3: Auto-detection & 1-click Restart to Apply
+                HStack(spacing: 14) {
+                    stepBadge("3", isCompleted: false)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text("권한을 허용한 뒤 DiskLens로 돌아오세요")
+                                .font(.headline)
+                            ProgressView()
+                                .controlSize(.mini)
+                                .help("권한 허용 여부를 실시간으로 확인하고 있습니다")
+                        }
+                        Text("전체 권한이 확인되면 자동으로 스캔합니다. macOS가 재시작을 요청하면 앱을 다시 열어 주세요.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 10)
+
+                    if vm.isRunningFromAppBundle {
+                        Button {
+                            vm.relaunchApp()
+                        } label: {
+                            Label("지금 다시 시작", systemImage: "arrow.clockwise.circle.fill")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                    }
+                }
+                .padding(16)
+                .frame(maxWidth: 620)
+                .background(Color(nsColor: .controlBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+
+                if let notice = vm.onboardingCheckNotice {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(.orange)
+                        Text(notice)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                    }
+                    .padding(12)
+                    .frame(maxWidth: 620)
+                    .background(Color.orange.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+
+                HStack(spacing: 18) {
+                    Button("권한 다시 확인") {
+                        vm.verifyPermissionAndStartScan()
+                    }
+                    .buttonStyle(.link)
+                    .font(.callout)
+
+                    Text("·")
+                        .foregroundStyle(.tertiary)
+
+                    Button(vm.snapshot == nil ? "허용된 범위만 스캔하기" : "스캔 결과로 돌아가기") {
+                        vm.skipPermissionOnboarding()
+                    }
+                    .buttonStyle(.link)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 20)
+            .frame(maxWidth: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var selectAppStep: some View {
+        HStack(spacing: 12) {
+            stepBadge("2", isCompleted: false)
+            Text("추가(+)를 누르고 DiskLens를 선택하세요")
+                .font(.headline)
+        }
+
+        HStack(spacing: 10) {
+            Image(nsImage: vm.icon(for: vm.draggableAppBundleURL.path))
+                .resizable()
+                .frame(width: 36, height: 36)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(vm.draggableAppBundleURL.lastPathComponent)
+                    .font(.body.weight(.semibold))
+                Text("이미 목록에 있다면 DiskLens 옆의 스위치를 켜세요.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
+
+        Text("앱을 찾기 어렵다면 아래 경로를 복사하고, 앱 선택 창에서 ⇧⌘G를 누른 뒤 붙여넣으세요.")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+        Text("macOS가 접근 범위를 물으면 필요한 폴더만 선택하거나, 모든 파일에 대한 접근이 필요할 때만 전체 디스크 접근 권한을 켜세요.")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder
+    private var dragAppStep: some View {
+        HStack(spacing: 12) {
+            stepBadge("2", isCompleted: vm.didDragAppFromOnboarding)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("아래 DiskLens 카드를 열린 설정 창 목록으로 끌어다 놓으세요")
+                    .font(.headline)
+                Text("왼쪽 카드를 목록에 놓고 스위치를 켜거나, 추가(+)를 눌러 DiskLens를 선택하세요.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+
+        HStack(spacing: 16) {
+            // Draggable App Bundle Tile (native AppKit file drag source)
+            ZStack {
+                VStack(spacing: 8) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "hand.draw.fill")
+                            .font(.caption2)
+                        Text("여기를 잡고 끌기")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.accentColor.opacity(0.14))
+                    .clipShape(Capsule())
+
+                    Image(nsImage: vm.icon(for: vm.draggableAppBundleURL.path))
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 54, height: 54)
+                        .shadow(color: .black.opacity(0.14), radius: 4, y: 2)
+
+                    Text(vm.draggableAppBundleURL.lastPathComponent)
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .padding(.vertical, 14)
+                .padding(.horizontal, 18)
+                .frame(width: 185, height: 142)
+                .background(
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(Color(nsColor: .windowBackgroundColor))
+                        .shadow(
+                            color: Color.accentColor.opacity(isHoveringDragCard ? 0.25 : 0.08),
+                            radius: isHoveringDragCard ? 8 : 3,
+                            y: 2
+                        )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(
+                            isHoveringDragCard ? Color.accentColor : Color.accentColor.opacity(0.45),
+                            style: StrokeStyle(lineWidth: isHoveringDragCard ? 2 : 1.5, dash: [6, 4])
+                        )
+                )
+                .scaleEffect(isHoveringDragCard ? 1.02 : 1.0)
+                .animation(.easeOut(duration: 0.15), value: isHoveringDragCard)
+
+                AppBundleDragSourceRepresentable(
+                    appURL: vm.draggableAppBundleURL,
+                    icon: vm.icon(for: vm.draggableAppBundleURL.path),
+                    onHoverChanged: { hovering in
+                        isHoveringDragCard = hovering
+                    },
+                    onDragStarted: {
+                        vm.didDragAppFromOnboarding = true
+                    }
+                )
+            }
+            .frame(width: 185, height: 142)
+            .help("마우스로 길게 잡고 시스템 설정 > 전체 디스크 접근 권한 목록으로 끌어다 놓으세요")
+
+            // Visual Arrow
+            VStack(spacing: 5) {
+                Image(systemName: "arrow.right.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(Color.accentColor)
+                Text("끌어다 놓기")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(width: 72)
+
+            // Visual Mockup of System Settings Target List
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "gear")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("시스템 설정 · 전체 디스크 접근 권한")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(spacing: 6) {
+                    HStack(spacing: 10) {
+                        Image(nsImage: vm.icon(for: vm.draggableAppBundleURL.path))
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 22, height: 22)
+                        Text("DiskLens")
+                            .font(.callout.weight(.medium))
+                        Spacer()
+                        // Mock ON Toggle Pill
+                        ZStack(alignment: .trailing) {
+                            Capsule()
+                                .fill(Color.accentColor)
+                                .frame(width: 34, height: 20)
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 16, height: 16)
+                                .padding(.trailing, 2)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9)
+                            .stroke(Color.accentColor.opacity(0.35), lineWidth: 1)
+                    )
+
+                    Text("목록에 놓거나 스위치를 켜 주세요")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 142)
+            .background(Color.primary.opacity(0.035))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+        }
+    }
+
+    private func stepBadge(_ number: String, isCompleted: Bool) -> some View {
+        Group {
+            if isCompleted {
+                Image(systemName: "checkmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 24, height: 24)
+                    .background(Color.green)
+                    .clipShape(Circle())
+            } else {
+                Text(number)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 24, height: 24)
+                    .background(Color.accentColor)
+                    .clipShape(Circle())
             }
         }
     }
@@ -397,7 +774,7 @@ struct ContentView: View {
                     )
 
                     // References ("쓰이는 곳")
-                    if !group.isBrewGroup {
+                    if !group.isBrewGroup && !group.id.hasPrefix("system:") && group.id != "tool:homebrew-installed" {
                         referencesCard(for: group)
                     }
 
@@ -800,5 +1177,118 @@ struct ContentView: View {
             .padding(.vertical, 1)
             .background(color.opacity(0.14))
             .clipShape(Capsule())
+    }
+}
+
+// MARK: - Native AppKit File Drag Source for DiskLens.app Bundle
+
+private struct AppBundleDragSourceRepresentable: NSViewRepresentable {
+    let appURL: URL
+    let icon: NSImage
+    let onHoverChanged: (Bool) -> Void
+    let onDragStarted: () -> Void
+
+    func makeNSView(context: Context) -> AppBundleDragSourceView {
+        let view = AppBundleDragSourceView()
+        view.appURL = appURL
+        view.dragIcon = icon
+        view.onHoverChanged = onHoverChanged
+        view.onDragStarted = onDragStarted
+        return view
+    }
+
+    func updateNSView(_ nsView: AppBundleDragSourceView, context: Context) {
+        nsView.appURL = appURL
+        nsView.dragIcon = icon
+        nsView.onHoverChanged = onHoverChanged
+        nsView.onDragStarted = onDragStarted
+    }
+}
+
+private final class AppBundleDragSourceView: NSView, NSDraggingSource {
+    var appURL: URL = Bundle.main.bundleURL
+    var dragIcon: NSImage = NSWorkspace.shared.icon(for: .applicationBundle)
+    var onHoverChanged: ((Bool) -> Void)?
+    var onDragStarted: (() -> Void)?
+
+    private var mouseDownPoint: NSPoint?
+    private var didStartDragInCurrentPress = false
+    private var trackingAreaRef: NSTrackingArea?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        NSCursor.openHand.set()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+        NSCursor.openHand.set()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+        NSCursor.arrow.set()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        mouseDownPoint = convert(event.locationInWindow, from: nil)
+        didStartDragInCurrentPress = false
+        NSCursor.closedHand.set()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        mouseDownPoint = nil
+        didStartDragInCurrentPress = false
+        NSCursor.openHand.set()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard !didStartDragInCurrentPress else { return }
+        let current = convert(event.locationInWindow, from: nil)
+        if let start = mouseDownPoint, hypot(current.x - start.x, current.y - start.y) < 3 {
+            return
+        }
+        didStartDragInCurrentPress = true
+        onDragStarted?()
+
+        let fileURL = appURL.standardizedFileURL as NSURL
+        let item = NSDraggingItem(pasteboardWriter: fileURL)
+
+        let iconSize = NSSize(width: 56, height: 56)
+        let previewImage = NSImage(size: iconSize, flipped: false) { rect in
+            self.dragIcon.draw(in: rect)
+            return true
+        }
+        let origin = NSPoint(x: current.x - iconSize.width / 2, y: current.y - iconSize.height / 2)
+        item.setDraggingFrame(NSRect(origin: origin, size: iconSize), contents: previewImage)
+
+        beginDraggingSession(with: [item], event: event, source: self)
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .outsideApplication ? [.copy, .link, .generic] : []
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        mouseDownPoint = nil
+        didStartDragInCurrentPress = false
     }
 }

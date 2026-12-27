@@ -18,12 +18,12 @@
 심볼릭 링크 대상 경로까지 해석해 아래 경로의 휴지통 이동을 거부(`protected_path`, 종료 코드 `1`)합니다.
 
 - **하위 경로까지 전체 차단**:
-  - 시스템: `/System`, `/usr`, `/bin`, `/sbin`, `/var`, `/etc`, `/private/var`, `/private/etc`, `/Applications`, `/Library/Keychains`, `/opt/homebrew`
-  - 홈 인증·키·전역 설정: `~/Library/Keychains`, `~/Library/Preferences`, `~/Library/Accounts`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.config`, `~/.docker/config.json`, `~/.android/debug.keystore`, `~/.android/adbkey`, `~/.android/adbkey.pub`, `~/.gradle/gradle.properties`, `~/.gradle/init.d`
-  - 홈 사용자 데이터·앱: `~/Applications`, `~/Desktop`, `~/Documents`, `~/Pictures`, `~/Movies`, `~/Music`, `~/Library/Mobile Documents`, `~/Library/CloudStorage`, `~/Library/Mail`, `~/Library/Messages`, `~/Library/Application Support/MobileSync`
+  - 시스템: `/System`, `/Library`, `/usr`, `/bin`, `/sbin`, `/var`, `/etc`, `/private/var`, `/private/etc`, `/private/tmp`, `/Applications`, `/opt`, `/cores`
+  - 홈 인증·키·전역 설정: `~/Library/Keychains`, `~/Library/Preferences`, `~/Library/Accounts`, `~/Library/Passwords`, `~/Library/Developer/Xcode/UserData`, `~/.Trash`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.config`, `~/.docker/config.json`, `~/.android/debug.keystore`, `~/.android/adbkey`, `~/.android/adbkey.pub`, `~/.gradle/gradle.properties`, `~/.gradle/init.d`
+  - 홈 사용자 데이터·기본 앱 DB: `~/Applications`, `~/Desktop`, `~/Documents`, `~/Pictures`, `~/Movies`, `~/Music`, `~/Library/Mobile Documents`, `~/Library/CloudStorage`, `~/Library/Mail`, `~/Library/Messages`, `~/Library/Safari`, `~/Library/Cookies`, `~/Library/Calendars`, `~/Library/Contacts`, `~/Library/Reminders`, `~/Library/Notes`, `~/Library/Metadata`, `~/Library/Application Support/MobileSync`, `~/Library/Application Support/AddressBook`, `~/Library/Containers/com.apple.*`, `~/Library/Group Containers/*com.apple.*`, `~/Library/Application Support/com.apple.*`
 - **루트 폴더 자체만 차단 (하위 개별 항목·캐시 정리는 허용)**:
-  - 시스템: `/`, `/Library`, `/Users`, `/Volumes`
-  - 홈: `~`, `~/Library`, `~/Library/Application Support`, `~/Library/Caches`, `~/Library/Containers`, `~/Library/Group Containers`, `~/Downloads`, `~/.android`, `~/.gradle`, `~/.docker`
+  - 시스템: `/`, `/Users`, `/Users/Shared`, `/Volumes`, `/private`, `/opt`
+  - 홈: `~`, `~/Library`, `~/Library/Application Support`, `~/Library/Caches`, `~/Library/Containers`, `~/Library/Group Containers`, `~/Library/Developer`, `~/Library/Developer/Xcode`, `~/Library/Developer/CoreSimulator`, `~/Library/Logs`, `~/Library/Saved Application State`, `~/Library/HTTPStorages`, `~/Library/WebKit`, `~/Downloads`, `~/.android`, `~/.gradle`, `~/.docker`
 
 ## 하지 말 것
 - 임의 경로에 대한 영구 삭제(`rm -rf`)를 실행하지 않는다. (일반 폴더·파일은 휴지통 이동만 지원하며, Homebrew에 한해서만 공식 `brew cleanup --prune=all`로 다운로드 캐시 및 이전 버전 설치본을 정리한다.)
